@@ -1,1 +1,51 @@
-*.retry
+.mypy_cache
+.pytest_cache
+.ruff_cache
+
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# macOS system files
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Test, coverage, and profiling reports
+.coverage
+.tox/
+nosetests.xml
+coverage.xml
+*.cover
+.hypothesis/
+.pytest_cache/
+
+# Poetry, pipenv, pip, etc.
+# poetry.lock
+Pipfile.lock
+
+
+# Build artifacts
+build/
+dist/
+*.egg-info/
+.eggs/
+*.manifest
+
+# Data/logs
+*.log
+
+# ai tools
+CLAUDE.md
+.claude/
+.continue/
+.kilocode/
+
+
