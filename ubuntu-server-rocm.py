@@ -12,6 +12,7 @@ def update():
         name="Install base packages",
         packages=[
             "git",
+            "lm-sensors",
             "network-manager",
             "rsync", 
             "trash-cli",
@@ -174,6 +175,7 @@ def install_cargo_tools():
             "cargo install --locked wlctl",  # wifi management
             "cargo install --locked zellij",  # better tmux
             "cargo install --locked dua-cli",  # disk usage
+            "cargo install --locked disktui",  # 
         ],
         _su_user=USER,
     )
@@ -185,6 +187,11 @@ def install_zerotier():
         commands=["curl -s https://install.zerotier.com | bash"],
     )
 
+def install_ollama():
+    server.shell(
+        name="Install Ollama",
+        commands=["curl -fsSL https://ollama.com/install.sh | sh"],
+    )
 
 def cleanup():
     server.shell(
@@ -193,16 +200,17 @@ def cleanup():
     )
 
 def main():
-    update()
-    install_rocm()
-    install_docker()
-    install_zsh()
-    install_uv()
-    install_rust()
-    install_nvtop()
-    install_zerotier()
-    install_cargo_tools()
-    cleanup()
+    # update()
+    # install_rocm()
+    # install_docker()
+    # install_zsh()
+    # install_uv()
+    # install_rust()
+    # install_nvtop()
+    # install_zerotier()
+    # install_cargo_tools()
+    install_ollama()
+    # cleanup()
 
 
 main()
