@@ -25,6 +25,21 @@ def install_rocm():
     )
 
 
+def install_cuda():
+    # CachyOS/Arch provides CUDA via the official repos/AUR.
+    pacman.packages(
+        name="Install CUDA stack",
+        packages=[
+            "cuda",
+            "cudnn",
+        ],
+    )
+    server.shell(
+        name="Add user to render and video groups for CUDA access",
+        commands=[f"usermod -aG render,video {USER}"],
+    )
+
+
 def install_zsh():
     pacman.packages(
         name="Install zsh",
@@ -66,8 +81,8 @@ def install_packages():
             "dua-cli", # disk usage analyzer
             "eza", # better ls
             "git",
-            "impala", # wifi tui
             "lm_sensors",     # package name is lm_sensors on Arch
+            "networkmanager", # network management
             "nvtop", # gpu monitoring
             "rsync", 
             "trash-cli",
@@ -83,8 +98,33 @@ def install_packages():
         name="Install specialized cargo tools",
         commands=[
             "cargo install --locked disktui", # gparted tui
+            "cargo install wlctl",
         ],
         _su_user=USER,
+    )
+
+
+
+
+def setup_networkmanager():
+    files.template(
+        name="Configure polkit rules for NetworkManager (network group)",
+        src=StringIO("\n".join([
+            "polkit.addRule(function(action, subject) {",
+            '    if (action.id.indexOf("org.freedesktop.NetworkManager.") == 0 &&',
+            '        subject.isInGroup("network")) {',
+            "        return polkit.Result.YES;",
+            "    }",
+            "});",
+        ])),
+        dest="/etc/polkit-1/rules.d/50-org.freedesktop.NetworkManager.rules",
+        user="root",
+        group="root",
+        mode="644",
+    )
+    server.shell(
+        name="Add user to network group",
+        commands=[f"gpasswd -a {USER} network"],
     )
 
 
@@ -96,17 +136,6 @@ def install_zerotier():
     server.shell(
         name="Enable ZeroTier service",
         commands=["systemctl enable --now zerotier-one"],
-    )
-
-
-def install_ollama():
-    pacman.packages(
-        name="Install Ollama",
-        packages=["ollama"],
-    )
-    server.shell(
-        name="Enable Ollama service",
-        commands=["systemctl enable --now ollama"],
     )
 
 
@@ -149,11 +178,13 @@ def setup_udisks2():
         src=StringIO("\n".join([
             "[Unit]",
             "Description=udiskie automounter",
-            "After=network.target",
+            "After=dbus.socket",
+            "Requires=dbus.socket",
             "",
             "[Service]",
-            "ExecStart=/usr/bin/udiskie --automount --no-tray --no-notify --filters=none",
-            "Restart=always",
+            "ExecStart=/usr/bin/udiskie --automount --no-tray --no-notify",
+            "Restart=on-failure",
+            "RestartSec=5",
             "",
             "[Install]",
             "WantedBy=default.target",
@@ -166,10 +197,9 @@ def setup_udisks2():
     server.shell(
         name="Enable udiskie systemd user service",
         commands=[
-            "systemctl --user daemon-reload",
-            "systemctl --user enable --now udiskie.service",
+            f"XDG_RUNTIME_DIR=/run/user/$(id -u {USER}) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u {USER})/bus systemctl --user -M {USER}@ daemon-reload",
+            f"XDG_RUNTIME_DIR=/run/user/$(id -u {USER}) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u {USER})/bus systemctl --user -M {USER}@ enable --now udiskie.service",
         ],
-        _su_user=USER,
     )
 
 
@@ -200,6 +230,52 @@ def setup_adios_scheduler():
     )
 
 
+def setup_nfs_server():
+    pacman.packages(
+        name="Install NFS utils",
+        packages=["nfs-utils"],
+    )
+    server.shell(
+        name="Enable NFS server",
+        commands=["systemctl enable --now nfs-server"],
+    )
+    files.directory(
+        name="Create NFS shared directory",
+        path="/srv/nfs/shared",
+        user=USER,
+        group=USER,
+    )
+    files.line(
+        name="Add NFS export",
+        path="/etc/exports",
+        line="/srv/nfs/shared *(rw,sync,no_subtree_check,all_squash,anonuid=1000,anongid=1000,insecure)",
+        present=True,
+    )
+    files.link(
+        name="Symlink ~/shared to /srv/nfs/shared",
+        path=f"/home/{USER}/shared",
+        target="/srv/nfs/shared",
+        user=USER,
+        group=USER,
+    )
+    server.shell(
+        name="Export NFS shares",
+        commands=["exportfs -arv"],
+    )
+    server.shell(
+        name="Allow NFS ports through firewall",
+        commands=[
+            "ufw allow nfs",
+            "ufw allow 111",
+            "ufw allow 20048/tcp",
+            "ufw allow 20048/udp",
+            "ufw allow 32765:32768/tcp",
+            "ufw allow 32765:32768/udp",
+            "ufw reload",
+        ],
+    )
+
+
 def cleanup():
     server.shell(
         name="Remove orphaned packages and clear cache",
@@ -214,9 +290,15 @@ def install_ollama():
         name="Install Ollama",
         packages=["ollama-rocm"],
     )
+    files.put(
+        name="Configure Ollama service environment",
+        src=StringIO("[Service]\nEnvironment=\"OLLAMA_HOST=0.0.0.0\"\n"),
+        dest="/etc/systemd/system/ollama.service.d/override.conf",
+        create_remote_dir=True,
+    )
     server.shell(
         name="Enable Ollama service",
-        commands=["systemctl enable --now ollama"],
+        commands=["systemctl daemon-reload", "systemctl enable --now ollama"],
     )
 
     # enable firewall rules for Ollama
@@ -228,13 +310,60 @@ def install_ollama():
     )
 
 
+def setup_lid_ignore():
+    files.template(
+        name="Create logind drop-in to ignore lid switch",
+        src=StringIO("\n".join([
+            "[Login]",
+            "HandleLidSwitch=ignore",
+            "HandleLidSwitchExternalPower=ignore",
+            "HandleLidSwitchDocked=ignore",
+            "LidSwitchIgnoreInhibited=no",
+        ])),
+        dest="/etc/systemd/logind.conf.d/lid-ignore.conf",
+        user="root",
+        group="root",
+        mode="644",
+        create_remote_dir=True,
+    )
+    server.shell(
+        name="Restart systemd-logind to apply lid settings",
+        commands=["systemctl restart systemd-logind"],
+    )
+
+    # server.shell(
+    #     name="Mask sleep targets to prevent suspend/hibernate",
+    #     commands=["systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target"],
+    # )
+
+
 def main():
-    install_rust()
-    install_packages()
-    install_ollama()
-    install_rocm()
-    install_zerotier()
+
+    # core
+    # update()
+    # install_rust()
+    # install_packages()
+    # install_zsh()
+    # setup_adios_scheduler()
     setup_udisks2()
-    cleanup()
+
+    # gpu
+    # install_cuda()
+    # install_rocm()
+    # install_ollama()
+
+    # wifi
+    # setup_networkmanager()
+    
+    # laptop
+    # setup_lid_ignore()
+    
+    # server
+    # install_zerotier()
+    # setup_nfs_server()
+
+    # cleanup()
+
+    
 
 main()
