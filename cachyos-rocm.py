@@ -3,7 +3,7 @@ from io import StringIO
 from pyinfra.operations import pacman, files, server
 
 USER = "eric"
-
+NFS_HOST = "10.0.0.38"
 
 def update():
     # update
@@ -81,7 +81,7 @@ def install_packages():
             "dua-cli", # disk usage analyzer
             "eza", # better ls
             "git",
-            "lm_sensors",     # package name is lm_sensors on Arch
+            "lm_sensors", # hardware monitoring
             "networkmanager", # network management
             "nvtop", # gpu monitoring
             "rsync", 
@@ -98,7 +98,7 @@ def install_packages():
         name="Install specialized cargo tools",
         commands=[
             "cargo install --locked disktui", # gparted tui
-            "cargo install wlctl",
+            "cargo install wlctl", # impala for network management
         ],
         _su_user=USER,
     )
@@ -128,14 +128,14 @@ def setup_networkmanager():
     )
 
 
-def install_zerotier():
+def install_tailscale():
     pacman.packages(
-        name="Install ZeroTier",
-        packages=["zerotier-one"],
+        name="Install Tailscale",
+        packages=["tailscale"],
     )
     server.shell(
-        name="Enable ZeroTier service",
-        commands=["systemctl enable --now zerotier-one"],
+        name="Enable Tailscale service",
+        commands=["systemctl enable --now tailscaled"],
     )
 
 
@@ -144,6 +144,13 @@ def setup_udisks2():
         name="Install udisks2 and udiskie",
         packages=["udisks2", "udiskie"],
     )
+    files.directory(
+        name="Create media mount point",
+        path="/media",
+        user="root",
+        group="root",
+    )
+
     files.template(
         name="Configure udev rule to mount to /media instead of /run/media",
         src=StringIO('ENV{ID_FS_USAGE}=="filesystem", ENV{UDISKS_FILESYSTEM_SHARED}="1"'),
@@ -276,6 +283,36 @@ def setup_nfs_server():
     )
 
 
+def setup_nfs_client():
+    pacman.packages(
+        name="Install NFS utils",
+        packages=["nfs-utils"],
+    )
+    files.directory(
+        name="Create /mnt/shared mount point",
+        path="/mnt/shared",
+        user="root",
+        group="root",
+    )
+    files.line(
+        name="Add NFS client fstab entry",
+        path="/etc/fstab",
+        line=f"{NFS_HOST}:/srv/nfs/shared\t/mnt/shared\tnfs\tnoauto,x-systemd.automount,x-systemd.idle-timeout=1min,rw,soft,intr,tcp,_netdev\t0\t0",
+        present=True,
+    )
+    server.shell(
+        name="Reload systemd daemon for fstab changes",
+        commands=["systemctl daemon-reload"],
+    )
+    files.link(
+        name="Symlink ~/shared to /mnt/shared",
+        path=f"/home/{USER}/shared",
+        target="/mnt/shared",
+        user=USER,
+        group=USER,
+    )
+
+
 def cleanup():
     server.shell(
         name="Remove orphaned packages and clear cache",
@@ -331,38 +368,34 @@ def setup_lid_ignore():
         commands=["systemctl restart systemd-logind"],
     )
 
-    # server.shell(
-    #     name="Mask sleep targets to prevent suspend/hibernate",
-    #     commands=["systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target"],
-    # )
-
-
 def main():
 
     # core
-    # update()
-    # install_rust()
-    # install_packages()
-    # install_zsh()
-    # setup_adios_scheduler()
+    update()
+    install_rust()
+    install_packages()
+    install_zsh()
+    setup_adios_scheduler()
     setup_udisks2()
 
     # gpu
     # install_cuda()
-    # install_rocm()
+    install_rocm()
     # install_ollama()
 
     # wifi
-    # setup_networkmanager()
+    setup_networkmanager()
     
     # laptop
-    # setup_lid_ignore()
+    setup_lid_ignore()
     
     # server
-    # install_zerotier()
+    # TODO: Have each function return post install instructions to run on the client, e.g. "Add user to network group and reboot for NetworkManager access"
+    install_tailscale()
     # setup_nfs_server()
+    setup_nfs_client()
 
-    # cleanup()
+    cleanup()
 
     
 
