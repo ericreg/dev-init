@@ -240,11 +240,15 @@ def setup_adios_scheduler():
 def setup_nfs_server():
     pacman.packages(
         name="Install NFS utils",
-        packages=["nfs-utils"],
+        packages=["nfs-utils", "cronie"],
     )
     server.shell(
         name="Enable NFS server",
         commands=["systemctl enable --now nfs-server"],
+    )
+    server.shell(
+        name="Enable cronie",
+        commands=["systemctl enable --now cronie"],
     )
     files.directory(
         name="Create NFS shared directory",
@@ -252,11 +256,12 @@ def setup_nfs_server():
         user=USER,
         group=USER,
     )
-    files.line(
+    server.shell(
         name="Add NFS export",
-        path="/etc/exports",
-        line="/srv/nfs/shared *(rw,sync,no_subtree_check,all_squash,anonuid=1000,anongid=1000,insecure)",
-        present=True,
+        commands=[
+            "grep -qxF '/srv/nfs/shared *(rw,sync,no_subtree_check,all_squash,anonuid=1000,anongid=1000,insecure)' /etc/exports "
+            "|| echo '/srv/nfs/shared *(rw,sync,no_subtree_check,all_squash,anonuid=1000,anongid=1000,insecure)' >> /etc/exports"
+        ],
     )
     files.link(
         name="Symlink ~/shared to /srv/nfs/shared",
@@ -280,6 +285,14 @@ def setup_nfs_server():
             "ufw allow 32765:32768/udp",
             "ufw reload",
         ],
+    )
+    files.put(
+        name="Add cron job to clean macOS dot-underscore files from NFS share",
+        src=StringIO("*/5 * * * * root find /srv/nfs/shared -name '._*' -delete\n"),
+        dest="/etc/cron.d/nfs-clean-macos",
+        user="root",
+        group="root",
+        mode="644",
     )
 
 
@@ -372,28 +385,28 @@ def main():
 
     # core
     update()
-    install_rust()
-    install_packages()
-    install_zsh()
-    setup_adios_scheduler()
-    setup_udisks2()
+    # install_rust()
+    # install_packages()
+    # install_zsh()
+    # setup_adios_scheduler()
+    # setup_udisks2()
 
     # gpu
     # install_cuda()
-    install_rocm()
+    # install_rocm()
     # install_ollama()
 
     # wifi
-    setup_networkmanager()
+    # setup_networkmanager()
     
     # laptop
-    setup_lid_ignore()
+    # setup_lid_ignore()
     
     # server
     # TODO: Have each function return post install instructions to run on the client, e.g. "Add user to network group and reboot for NetworkManager access"
-    install_tailscale()
-    # setup_nfs_server()
-    setup_nfs_client()
+    # install_tailscale()
+    setup_nfs_server()
+    # setup_nfs_client()
 
     cleanup()
 
