@@ -5,6 +5,25 @@ from pyinfra.operations import pacman, files, server
 USER = "eric"
 NFS_HOST = "10.0.0.38"
 
+def add_users(users: list[str], groups: list[str] | None = None, copy_from: str | None = None):
+    for user in users:
+        server.shell(
+            name=f"Create {user} if not exists",
+            commands=[f"id -u {user} &>/dev/null || useradd -m {user}"],
+        )
+        if copy_from:
+            server.shell(
+                name=f"Add {user} to same groups as {copy_from}",
+                commands=[f"usermod -aG $(id -nG {copy_from} | tr ' ' ',') {user}"],
+            )
+        elif groups:
+            groups_str = ",".join(groups)
+            server.shell(
+                name=f"Add {user} to groups: {groups_str}",
+                commands=[f"usermod -aG {groups_str} {user}"],
+            )
+
+
 def update():
     # update
     pacman.update()
@@ -89,7 +108,6 @@ def install_packages():
             "unzip",
             "uv", # universal version manager
             "zellij", # better tmux
-            "zoxide", # better cd with fuzzy finding
         ],
     )
 
@@ -102,7 +120,6 @@ def install_packages():
         ],
         _su_user=USER,
     )
-
 
 
 
@@ -152,8 +169,11 @@ def setup_udisks2():
     )
 
     files.template(
-        name="Configure udev rule to mount to /media instead of /run/media",
-        src=StringIO('ENV{ID_FS_USAGE}=="filesystem", ENV{UDISKS_FILESYSTEM_SHARED}="1"'),
+        name="Configure udev rule for shared automounts under /media",
+        src=StringIO(
+            'ENV{ID_FS_USAGE}=="filesystem", ENV{UDISKS_FILESYSTEM_SHARED}="1", '
+            'ENV{UDISKS_SYSTEM}="0", ENV{UDISKS_AUTO}="1"'
+        ),
         dest="/etc/udev/rules.d/99-udisks2.rules",
         user="root",
         group="root",
@@ -180,6 +200,27 @@ def setup_udisks2():
         user=USER,
         group=USER,
     )
+    files.directory(
+        name="Create udiskie config directory",
+        path=f"/home/{USER}/.config/udiskie",
+        user=USER,
+        group=USER,
+    )
+    files.template(
+        name="Configure udiskie to automount USB/removable drives only",
+        src=StringIO("\n".join([
+            "program_options:",
+            "  automount: true",
+            "device_config:",
+            "  - is_filesystem: true",
+            "    ignore: false",
+            "    automount: true",
+        ])),
+        dest=f"/home/{USER}/.config/udiskie/config.yml",
+        user=USER,
+        group=USER,
+        mode="644",
+    )
     files.template(
         name="Create udiskie systemd user service",
         src=StringIO("\n".join([
@@ -190,6 +231,7 @@ def setup_udisks2():
             "",
             "[Service]",
             "ExecStart=/usr/bin/udiskie --automount --no-tray --no-notify",
+            "ExecStartPost=/usr/bin/udiskie-mount --all",
             "Restart=on-failure",
             "RestartSec=5",
             "",
@@ -201,12 +243,32 @@ def setup_udisks2():
         group=USER,
         mode="644",
     )
+
+
+    # Set environment variables for systemd user services
+    # to access the correct DBus session and XDG runtime directory
+    user_runtime_dir = f"/run/user/$(id -u {USER})"
+    user_systemd_env = (
+        f"XDG_RUNTIME_DIR={user_runtime_dir} "
+        f"DBUS_SESSION_BUS_ADDRESS=unix:path={user_runtime_dir}/bus"
+    )
+
+    server.shell(
+        name="Reload udev rules for udiskie automount hints",
+        commands=[
+            "udevadm control --reload-rules",
+            "udevadm trigger --subsystem-match=block --action=add",
+        ],
+    )
+
     server.shell(
         name="Enable udiskie systemd user service",
         commands=[
-            f"XDG_RUNTIME_DIR=/run/user/$(id -u {USER}) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u {USER})/bus systemctl --user -M {USER}@ daemon-reload",
-            f"XDG_RUNTIME_DIR=/run/user/$(id -u {USER}) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u {USER})/bus systemctl --user -M {USER}@ enable --now udiskie.service",
+            f"{user_systemd_env} systemctl --user daemon-reload",
+            f"{user_systemd_env} systemctl --user enable udiskie.service",
+            f"{user_systemd_env} systemctl --user restart udiskie.service",
         ],
+        _su_user=USER,
     )
 
 
@@ -237,7 +299,42 @@ def setup_adios_scheduler():
     )
 
 
+def setup_server_mounts():
+    drives = [
+        ("738cd788-48b3-4372-81f3-581a1add9865", "/mnt/media", "btrfs"),
+        ("70a2ee38-3c04-47f5-b6cd-ab83a79aa68c", "/mnt/extra", "btrfs"),
+        ("72066446-dbbb-4a75-8520-592779417082", "/mnt/shared", "btrfs"),
+    ]
+    options = "defaults,noatime,nofail,x-systemd.device-timeout=5s"
+
+    for _, mountpoint, _ in drives:
+        files.directory(
+            name=f"Create {mountpoint} mount point",
+            path=mountpoint,
+            user="root",
+            group="root",
+        )
+
+    for uuid, mountpoint, fstype in drives:
+        files.line(
+            name=f"Add fstab entry for {mountpoint}",
+            path="/etc/fstab",
+            line=rf"^UUID={uuid}\s+.*$",
+            replace=f"UUID={uuid}\t{mountpoint}\t{fstype}\t{options}\t0\t0",
+            ensure_newline=True,
+        )
+
+    server.shell(
+        name="Reload systemd and mount all fstab entries",
+        commands=["systemctl daemon-reload", "mount -a"],
+    )
+
+
 def setup_nfs_server():
+    shared_export_options = "rw,sync,no_subtree_check,all_squash,anonuid=1000,anongid=1000,insecure"
+    media_export_options = (
+        "rw,sync,no_subtree_check,all_squash,anonuid=1000,anongid=1000,insecure,crossmnt"
+    )
     pacman.packages(
         name="Install NFS utils",
         packages=["nfs-utils", "cronie"],
@@ -256,12 +353,27 @@ def setup_nfs_server():
         user=USER,
         group=USER,
     )
-    server.shell(
-        name="Add NFS export",
-        commands=[
-            "grep -qxF '/srv/nfs/shared *(rw,sync,no_subtree_check,all_squash,anonuid=1000,anongid=1000,insecure)' /etc/exports "
-            "|| echo '/srv/nfs/shared *(rw,sync,no_subtree_check,all_squash,anonuid=1000,anongid=1000,insecure)' >> /etc/exports"
-        ],
+    files.directory(
+        name="Create NFS exports.d directory",
+        path="/etc/exports.d",
+        user="root",
+        group="root",
+    )
+    files.put(
+        name="Manage NFS exports in dedicated exports.d file",
+        src=StringIO(
+            "\n".join(
+                [
+                    f"/srv/nfs/shared *({shared_export_options})",
+                    f"/mnt *({media_export_options})",
+                ]
+            )
+            + "\n"
+        ),
+        dest="/etc/exports.d/nfs-shared.exports",
+        user="root",
+        group="root",
+        mode="644",
     )
     files.link(
         name="Symlink ~/shared to /srv/nfs/shared",
@@ -297,30 +409,44 @@ def setup_nfs_server():
 
 
 def setup_nfs_client():
+    nfs_mount_options = "noauto,x-systemd.automount,x-systemd.idle-timeout=1min,rw,soft,intr,tcp,_netdev"
     pacman.packages(
         name="Install NFS utils",
         packages=["nfs-utils"],
     )
+    files.line(
+        name="Remove legacy NFS client shared fstab entry",
+        path="/etc/fstab",
+        line=rf"^{NFS_HOST}:/srv/nfs/shared\s+/mnt/shared\s+.*$",
+        present=False,
+    )
+    files.line(
+        name="Remove legacy NFS client anime fstab entry",
+        path="/etc/fstab",
+        line=rf"^{NFS_HOST}:/media/anime\s+/mnt/anime\s+.*$",
+        present=False,
+    )
     files.directory(
-        name="Create /mnt/shared mount point",
-        path="/mnt/shared",
+        name="Create /mnt/media mount point",
+        path="/mnt/media",
         user="root",
         group="root",
     )
     files.line(
-        name="Add NFS client fstab entry",
+        name="Add NFS client media fstab entry",
         path="/etc/fstab",
-        line=f"{NFS_HOST}:/srv/nfs/shared\t/mnt/shared\tnfs\tnoauto,x-systemd.automount,x-systemd.idle-timeout=1min,rw,soft,intr,tcp,_netdev\t0\t0",
-        present=True,
+        line=rf"^{NFS_HOST}:/mnt\s+/mnt/media\s+.*$",
+        replace=f"{NFS_HOST}:/mnt\t/mnt/media\tnfs\t{nfs_mount_options}\t0\t0",
+        ensure_newline=True,
     )
     server.shell(
         name="Reload systemd daemon for fstab changes",
         commands=["systemctl daemon-reload"],
     )
     files.link(
-        name="Symlink ~/shared to /mnt/shared",
-        path=f"/home/{USER}/shared",
-        target="/mnt/shared",
+        name="Symlink ~/media to /mnt/media",
+        path=f"/home/{USER}/media",
+        target="/mnt/media",
         user=USER,
         group=USER,
     )
@@ -359,6 +485,16 @@ def install_ollama():
         ],
     )
 
+def setup_docker():
+    pacman.packages(
+        name="Install Docker",
+        packages=["docker", "docker-compose"],
+    )
+    server.shell(
+        name="Enable Docker service",
+        commands=["systemctl enable --now docker"],
+    )
+    add_users(users=[USER], groups=["docker"])
 
 def setup_lid_ignore():
     files.template(
@@ -390,6 +526,7 @@ def main():
     # install_zsh()
     # setup_adios_scheduler()
     # setup_udisks2()
+    # setup_docker()
 
     # gpu
     # install_cuda()
@@ -405,11 +542,16 @@ def main():
     # server
     # TODO: Have each function return post install instructions to run on the client, e.g. "Add user to network group and reboot for NetworkManager access"
     # install_tailscale()
+    setup_server_mounts()
     setup_nfs_server()
     # setup_nfs_client()
 
+    # add_users(
+    #     users=["allisu"],
+    #     copy_from=USER,
+    # )
+
     cleanup()
 
-    
 
 main()
