@@ -169,10 +169,13 @@ def setup_udisks2():
     )
 
     files.template(
-        name="Configure udev rule for shared automounts under /media",
+        name="Configure udev rule for shared automounts of USB drives under /media",
+        # Only tag USB-attached filesystems as auto-mountable / non-system.
+        # Internal HDDs are handled by fstab in setup_server_mounts() and must
+        # NOT be picked up by udisks/udiskie, so we match ID_BUS=="usb" only.
         src=StringIO(
-            'ENV{ID_FS_USAGE}=="filesystem", ENV{UDISKS_FILESYSTEM_SHARED}="1", '
-            'ENV{UDISKS_SYSTEM}="0", ENV{UDISKS_AUTO}="1"'
+            'SUBSYSTEM=="block", ENV{ID_FS_USAGE}=="filesystem", ENV{ID_BUS}=="usb", '
+            'ENV{UDISKS_FILESYSTEM_SHARED}="1", ENV{UDISKS_SYSTEM}="0", ENV{UDISKS_AUTO}="1"'
         ),
         dest="/etc/udev/rules.d/99-udisks2.rules",
         user="root",
@@ -212,7 +215,12 @@ def setup_udisks2():
             "program_options:",
             "  automount: true",
             "device_config:",
+            # Never touch internal disks (fstab-managed HDDs) - match first.
+            "  - is_systeminternal: true",
+            "    ignore: true",
+            # Automount external/removable USB filesystems.
             "  - is_filesystem: true",
+            "    is_systeminternal: false",
             "    ignore: false",
             "    automount: true",
         ])),
@@ -525,7 +533,7 @@ def main():
     # install_packages()
     # install_zsh()
     # setup_adios_scheduler()
-    # setup_udisks2()
+    setup_udisks2()
     # setup_docker()
 
     # gpu
